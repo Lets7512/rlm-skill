@@ -28,6 +28,34 @@ function logEvent(event, details) {
   } catch (e) {}
 }
 
+var PYTHON_BIN = null;
+
+/**
+ * Resolve the Python interpreter name for this host.
+ *
+ * Why: hardcoding "python" makes every python execution fail with exit 127 on
+ * Debian-family systems (incl. WSL), which ship only "python3" per PEP 394.
+ * Windows installers do the opposite and provide only "python", so a fixed
+ * name cannot be correct on both — probe instead.
+ *
+ * Falsifier: if a host ever provides neither name, we return the platform's
+ * preferred name so the caller fails loudly with the real "not found" error.
+ * Do NOT swallow that into a silent no-op.
+ */
+function pythonBin() {
+  if (PYTHON_BIN) return PYTHON_BIN;
+  var names = process.platform === "win32" ? ["python", "python3"] : ["python3", "python"];
+  for (var i = 0; i < names.length; i++) {
+    try {
+      execSync(names[i] + " --version", { stdio: "ignore", timeout: 5000, windowsHide: true });
+      PYTHON_BIN = names[i];
+      return PYTHON_BIN;
+    } catch (e) {}
+  }
+  PYTHON_BIN = names[0];
+  return PYTHON_BIN;
+}
+
 function executeCode(language, code, timeout) {
   timeout = timeout || TIMEOUT;
   var tmpDir = path.join(os.tmpdir(), "rlm-exec");
@@ -41,7 +69,7 @@ function executeCode(language, code, timeout) {
     case "python3":
       tmpFile = path.join(tmpDir, "exec_" + Date.now() + ".py");
       fs.writeFileSync(tmpFile, code);
-      cmd = 'python "' + tmpFile + '"';
+      cmd = pythonBin() + ' "' + tmpFile + '"';
       break;
     case "javascript":
     case "js":
@@ -53,7 +81,20 @@ function executeCode(language, code, timeout) {
     case "shell":
     case "bash":
     case "sh":
-      cmd = "bash -c " + JSON.stringify(code);
+      // Why a temp file instead of `bash -c <JSON.stringify(code)>`:
+      // JSON escaping is not shell quoting. JSON.stringify turns a newline into
+      // the two characters \ and n; bash then consumes the backslash inside the
+      // double-quoted argument and joins the lines, so `X=1\necho "$X"` runs as
+      // the single word `X=1necho`. Every multi-line snippet was corrupted this
+      // way, and rlm_execute_file always prepends an `export FILE_CONTENT_PATH`
+      // line, so even one-liners were affected there.
+      //
+      // Falsifier: if this is ever reverted to an inline command string, a
+      // two-line snippet such as `X=1` + `echo "[$X]"` must print `[1]`.
+      // It printed `X=1necho: command not found` before this change.
+      tmpFile = path.join(tmpDir, "exec_" + Date.now() + ".sh");
+      fs.writeFileSync(tmpFile, code);
+      cmd = 'bash "' + tmpFile + '"';
       break;
     default:
       return { stdout: "", stderr: "Unsupported language: " + language, exitCode: 1 };
